@@ -40,8 +40,8 @@ int main() {
     std::vector<f64>      results;
 
     std::vector<std::string> fenFiles = {
-      "data/dfrcv1.txt",   "data/dfrcv0.txt",    "data/v3.txt",         "data/v4_5knpm.txt",
-      "data/v4_8knpm.txt", "data/v4_16knpm.txt", "data/v4.1_5knpm.txt", "data/v4.1_8knpm.txt",
+      "data/v5_25knpm.txt",  "data/v4_5knpm.txt",   "data/v4_8knpm.txt",    "data/v4_16knpm.txt",
+      "data/v4.1_5knpm.txt", "data/v4.1_8knpm.txt", "data/v4.1_16knpm.txt", "data/dfrcv2.txt",
     };
     for (auto& file : fenFiles) {
         file += "_siriusformat";
@@ -71,18 +71,20 @@ int main() {
         return lines;
     };
 
+    struct RawEntry {
+        std::string line;
+        std::string filename;
+    };
+
+    std::vector<RawEntry> raw_lines;
+
     std::cout << "Counting positions..." << std::endl;
     for (const auto& filename : fenFiles) {
         total_positions_estimate += count_lines(filename);
     }
     std::cout << "Estimated positions: " << total_positions_estimate << "\n";
 
-    positions.reserve(total_positions_estimate);
-    results.reserve(total_positions_estimate);
-
-    // Huge pages optimization for dynamic arrays
-    advise_huge_pages(positions.data(), positions.capacity() * sizeof(Position));
-    advise_huge_pages(results.data(), results.capacity() * sizeof(f64));
+    raw_lines.reserve(total_positions_estimate);
 
     for (const auto& filename : fenFiles) {
         std::ifstream fenFile(filename);
@@ -90,73 +92,117 @@ int main() {
             std::cerr << "Error opening " << filename << "\n";
             return 1;
         }
-
         std::string line;
         while (std::getline(fenFile, line)) {
-            size_t pipe1 = line.find('|');
-            size_t pipe2 = line.find('|', pipe1 + 1);
-
-            if (pipe1 == std::string::npos || pipe2 == std::string::npos) {
-                std::cerr << "Bad line format in " << filename << ": " << line << "\n";
-                continue;
-            }
-
-            std::string fen = line.substr(0, pipe1);
-            while (!fen.empty() && std::isspace(fen.back())) {
-                fen.pop_back();
-            }
-            auto parsed = Position::parse(fen);
-            if (!parsed) {
-                continue;
-            }
-            positions.push_back(*parsed);
-
-            std::string score_str = line.substr(pipe1 + 1, pipe2 - pipe1 - 1);
-
-            double score = 0.0;
-            try {
-                score = std::stof(score_str);
-            } catch (...) {
-                std::cerr << "Failed to parse score: " << score_str << "\n";
-                continue;
-            }
-            if (score < 0.0) {
-                std::cerr << "invalid score (<0): " << score << "\n";
-                continue;
-            }
-            if (score > 1.0) {
-                std::cerr << "invalid score (>1): " << score << "\n";
-                continue;
-            }
-
-            std::string result_str = line.substr(pipe2 + 1);
-
-            double wdl = 0.0;
-            try {
-                wdl = std::stof(result_str);
-            } catch (...) {
-                std::cerr << "Failed to parse game result: " << result_str << "\n";
-                continue;
-            }
-            if (wdl < 0.0) {
-                std::cerr << "invalid game result (<0): " << wdl << "\n";
-                continue;
-            }
-            if (wdl > 1.0) {
-                std::cerr << "invalid game result (>1): " << wdl << "\n";
-                continue;
-            }
-
-            auto result = std::lerp(score, wdl, WDL);
-
-            assert(result >= std::min(score, wdl));
-            assert(result <= std::max(score, wdl));
-
-            results.push_back(result);
+            raw_lines.push_back({std::move(line), filename});
         }
     }
 
+    std::cout << "Read " << raw_lines.size() << " raw lines. Parsing...\n";
+
+    const size_t N = raw_lines.size();
+
+    positions.resize(N);
+    results.resize(N, -1.0);
+
+    advise_huge_pages(positions.data(), positions.capacity() * sizeof(Position));
+    advise_huge_pages(results.data(), results.capacity() * sizeof(f64));
+
+    {
+        std::vector<std::thread> parse_threads;
+        parse_threads.reserve(thread_count);
+
+        for (u32 t = 0; t < thread_count; ++t) {
+            parse_threads.emplace_back([&, t]() {
+                for (size_t i = t; i < N; i += thread_count) {
+                    const auto& [line, filename] = raw_lines[i];
+
+                    size_t pipe1 = line.find('|');
+                    size_t pipe2 = line.find('|', pipe1 + 1);
+
+                    if (pipe1 == std::string::npos || pipe2 == std::string::npos) {
+                        std::cerr << "Bad line format in " << filename << ": " << line << "\n";
+                        continue;
+                    }
+
+                    std::string fen = line.substr(0, pipe1);
+                    while (!fen.empty() && std::isspace(fen.back())) {
+                        fen.pop_back();
+                    }
+                    auto parsed = Position::parse(fen);
+                    if (!parsed) {
+                        std::cerr << "Failed to parse FEN in " << filename << ": " << fen << "\n";
+                        continue;
+                    }
+
+                    std::string score_str = line.substr(pipe1 + 1, pipe2 - pipe1 - 1);
+
+                    double score = 0.0;
+                    try {
+                        score = std::stof(score_str);
+                    } catch (...) {
+                        std::cerr << "Failed to parse score: " << score_str << "\n";
+                        continue;
+                    }
+                    if (score < 0.0) {
+                        std::cerr << "invalid score (<0): " << score << "\n";
+                        continue;
+                    }
+                    if (score > 1.0) {
+                        std::cerr << "invalid score (>1): " << score << "\n";
+                        continue;
+                    }
+
+                    std::string result_str = line.substr(pipe2 + 1);
+
+                    double wdl = 0.0;
+                    try {
+                        wdl = std::stof(result_str);
+                    } catch (...) {
+                        std::cerr << "Failed to parse game result: " << result_str << "\n";
+                        continue;
+                    }
+                    if (wdl < 0.0) {
+                        std::cerr << "invalid game result (<0): " << wdl << "\n";
+                        continue;
+                    }
+                    if (wdl > 1.0) {
+                        std::cerr << "invalid game result (>1): " << wdl << "\n";
+                        continue;
+                    }
+
+                    const f64 result = std::lerp(score, wdl, WDL);
+
+                    assert(result >= std::min(score, wdl));
+                    assert(result <= std::max(score, wdl));
+
+                    positions[i] = *parsed;
+                    results[i]   = result;
+                }
+            });
+        }
+        for (auto& th : parse_threads) {
+            th.join();
+        }
+    }
+
+    {
+        size_t write = 0;
+        for (size_t read = 0; read < N; ++read) {
+            if (results[read] >= 0.0) {
+                if (write != read) {
+                    positions[write] = std::move(positions[read]);
+                    results[write]   = results[read];
+                }
+                ++write;
+            }
+        }
+        positions.resize(write);
+        results.resize(write);
+    }
+
     std::cout << "Loaded " << positions.size() << " FENs.\n";
+
     if (positions.empty()) {
         return 1;
     }
@@ -168,14 +214,14 @@ int main() {
     Parameters current_parameter_values = Graph::get().get_all_parameter_values();
 
     // Uncomment for zero tune: Overwrite them all with zeros.
-    current_parameter_values = Parameters::zeros(parameter_count);
+    current_parameter_values = Parameters::rand_init(parameter_count);
 
     // The optimizer will now start with all-zero parameters
-    AdamW optim(parameter_count, 10, 0.9, 0.999, 1e-8, 0.0);
+    AdamW optim(parameter_count, 1, 0.9, 0.999, 1e-8, 0.0);
 #ifdef PROFILE_RUN
     const i32 epochs = 8;
 #else
-    const i32 epochs = 1000;
+    const i32 epochs = 450;
 #endif
     const f64 K = 1.0 / 400;
 
@@ -270,8 +316,38 @@ int main() {
         }).detach();
     }
 
+    // Freeze all parameters before tuning, except for material parameters.
+    ParameterCountInfo counts = Globals::get().get_parameter_counts();
+
+    // Freeze all value
+    Globals::get().freeze_value_range(0, counts.parameter_count);
+
+    // Freeze all pair, except first 5 (material parameters)
+    Globals::get().freeze_pair_range(5, counts.pair_parameter_count);
+
     // Epoch loop
     for (int epoch = 0; epoch < epochs; ++epoch) {
+
+        if (epoch == 24) {
+            // Unfreeze all parameters after 24 epochs. Dont unfreeze king safety just yet
+            Globals::get().unfreeze_value_range(0, counts.parameter_count);
+            Globals::get().unfreeze_pair_range(
+              0, counts.pair_parameter_count - (28 + 7 + 28 + 5 + 5 + 1 + 1 + 1 + 1 + 1 + 2));
+            optim.set_lr(.1);
+        }
+        if (epoch == 96) {
+            // Unfreeze king safety parameters after 96 epochs
+            Globals::get().unfreeze_pair_range(0, counts.pair_parameter_count);
+        }
+
+
+        if (epoch < 24) {
+            optim.set_lr(20.0 * std::pow(0.0333, double(epoch) / 24.0));
+        } else if (epoch < 72) {
+            optim.set_lr(2 * std::pow(0.0667, double(epoch - 24) / 28.0));
+        } else {
+            optim.set_lr(std::pow(0.1, double(epoch - 72) / 128.0));
+        }
 
         std::cout << "Epoch " << epoch + 1 << "/" << epochs << "\n";
 
@@ -302,14 +378,23 @@ int main() {
         std::cout << "inline const PParam TEMPO_VAL  = " << TEMPO_VAL << ";" << std::endl;
         std::cout << std::endl;
 
+        std::cout << "inline const PParam BISHOP_XRAY_PAWNS   = " << BISHOP_XRAY_PAWNS << ";"
+                  << std::endl;
         std::cout << "inline const PParam BISHOP_PAIR_VAL   = " << BISHOP_PAIR_VAL << ";"
                   << std::endl;
         std::cout << "inline const PParam ROOK_OPEN_VAL     = " << ROOK_OPEN_VAL << ";"
                   << std::endl;
         std::cout << "inline const PParam ROOK_SEMIOPEN_VAL = " << ROOK_SEMIOPEN_VAL << ";"
                   << std::endl;
+        std::cout << "inline const PParam MINOR_BEHIND_PAWN = " << MINOR_BEHIND_PAWN << ";"
+                  << std::endl;
+        std::cout << "inline const PParam RESTRICTED_SQUARES = " << RESTRICTED_SQUARES << ";"
+                  << std::endl;
+
         std::cout << std::endl;
         std::cout << "inline const PParam DOUBLED_PAWN_VAL = " << DOUBLED_PAWN_VAL << ";"
+                  << std::endl;
+        std::cout << "inline const PParam ISOLATED_PAWN_VAL = " << ISOLATED_PAWN_VAL << ";"
                   << std::endl;
         std::cout << std::endl;
 
@@ -358,16 +443,6 @@ int main() {
         print_table("BISHOP_MOBILITY", BISHOP_MOBILITY);
         print_table("ROOK_MOBILITY", ROOK_MOBILITY);
         print_table("QUEEN_MOBILITY", QUEEN_MOBILITY);
-        print_table("KING_MOBILITY", KING_MOBILITY);
-        std::cout << std::endl;
-
-        print_table("KNIGHT_KING_RING", KNIGHT_KING_RING);
-        print_table("BISHOP_KING_RING", BISHOP_KING_RING);
-        print_table("ROOK_KING_RING", ROOK_KING_RING);
-        print_table("QUEEN_KING_RING", QUEEN_KING_RING);
-        std::cout << std::endl;
-        print_table("PT_INNER_RING_ATTACKS", PT_INNER_RING_ATTACKS);
-        print_table("PT_OUTER_RING_ATTACKS", PT_OUTER_RING_ATTACKS);
         std::cout << std::endl;
 
         std::cout << "inline const PParam PAWN_THREAT_KNIGHT = " << PAWN_THREAT_KNIGHT << ";"
@@ -380,25 +455,15 @@ int main() {
                   << std::endl;
         std::cout << std::endl;
 
-        std::cout << "inline const PParam KNIGHT_THREAT_BISHOP = " << KNIGHT_THREAT_BISHOP << ";"
+        print_table("MINOR_THREAT", MINOR_THREAT);
+        print_table("ROOK_THREAT", ROOK_THREAT);
+        std::cout << "inline const PParam KING_THREAT  = " << KING_THREAT << ";" << std::endl
                   << std::endl;
-        std::cout << "inline const PParam KNIGHT_THREAT_ROOK   = " << KNIGHT_THREAT_ROOK << ";"
-                  << std::endl;
-        std::cout << "inline const PParam KNIGHT_THREAT_QUEEN  = " << KNIGHT_THREAT_QUEEN << ";"
-                  << std::endl;
-        std::cout << std::endl;
-
-        std::cout << "inline const PParam BISHOP_THREAT_KNIGHT = " << BISHOP_THREAT_KNIGHT << ";"
-                  << std::endl;
-        std::cout << "inline const PParam BISHOP_THREAT_ROOK   = " << BISHOP_THREAT_ROOK << ";"
-                  << std::endl;
-        std::cout << "inline const PParam BISHOP_THREAT_QUEEN  = " << BISHOP_THREAT_QUEEN << ";"
-                  << std::endl;
-        std::cout << std::endl;
 
         print_table("BISHOP_PAWNS", BISHOP_PAWNS);
         std::cout << std::endl;
-
+        std::cout << "inline const PParam ROOK_LINEUP = " << ROOK_LINEUP << ";" << std::endl;
+        std::cout << std::endl;
         auto printPsqtArray = [](const std::string& name, const auto& arr) {
             std::cout << "inline const std::array<PParam, " << arr.size() << "> " << name << " = {"
                       << std::endl;
@@ -437,18 +502,52 @@ int main() {
             std::cout << "}};" << std::endl;
         };
 
+        std::cout << "inline const PParam KS_NO_QUEEN = " << KS_NO_QUEEN << ";" << std::endl;
+        std::cout << std::endl;
+
+        print_table("PT_INNER_RING_ATTACKS", PT_INNER_RING_ATTACKS);
+        print_table("PT_OUTER_RING_ATTACKS", PT_OUTER_RING_ATTACKS);
+        std::cout << std::endl;
+
+
+        std::cout << "inline const PParam KS_FLANK_ATTACK = " << KS_FLANK_ATTACK << ";"
+                  << std::endl;
+        std::cout << "inline const PParam KS_FLANK_DEFENSE = " << KS_FLANK_DEFENSE << ";"
+                  << std::endl;
+        std::cout << "inline const PParam KS_FLANK_DOUBLE_ATTACK   = " << KS_FLANK_DOUBLE_ATTACK
+                  << ";" << std::endl;
+        std::cout << "inline const PParam KS_FLANK_DOUBLE_DEFENSE  = " << KS_FLANK_DOUBLE_DEFENSE
+                  << ";" << std::endl;
+        std::cout << std::endl;
+
         print_2d_array("KING_SHELTER", KING_SHELTER);
         print_table("BLOCKED_SHELTER_STORM", BLOCKED_SHELTER_STORM);
         print_2d_array("SHELTER_STORM", SHELTER_STORM);
+
+        auto print_sigmoid = [](const std::string& name, const auto& sigmoid, const i32 templ) {
+            PairHandle a_h = static_cast<PairHandle>(sigmoid.a());
+            PairHandle c_h = static_cast<PairHandle>(sigmoid.c());
+            std::cout << "inline TunableSigmoid<" << templ << "> " << name << "(\n"
+                      << "\t" << std::lround(a_h.first()) << ", " << std::lround(a_h.second())
+                      << ", " << std::lround(c_h.first()) << ", " << std::lround(c_h.second())
+                      << "\n"
+                      << ");\n";
+        };
+        print_sigmoid("KING_SAFETY_ACTIVATION", KING_SAFETY_ACTIVATION, 32);
+
+        std::cout << std::endl;
+
+        std::cout << "inline VParam WINNABLE_PAWNS = " << WINNABLE_PAWNS << ";\n";
+        std::cout << "inline VParam WINNABLE_SYM = " << WINNABLE_SYM << ";\n";
+        std::cout << "inline VParam WINNABLE_ASYM = " << WINNABLE_ASYM << ";\n";
+        std::cout << "inline VParam WINNABLE_PAWN_ENDGAME = " << WINNABLE_PAWN_ENDGAME << ";\n";
+        std::cout << "inline VParam WINNABLE_BIAS = " << WINNABLE_BIAS << ";\n";
+        std::cout << std::endl;
 
 #endif
         const auto end = time::Clock::now();
         std::cout << "// Epoch duration: " << time::cast<time::FloatSeconds>(end - start).count()
                   << "s\n";
-
-        if (epoch > 5) {
-            optim.set_lr(optim.get_lr() * 0.99);
-        }
     }
 
     return 0;

@@ -135,7 +135,7 @@ void Searcher::reset() {
     for (auto& worker : m_workers) {
         worker->reset_thread_data();
     }
-    tt.clear();
+    tt.clear(m_workers.size());
 }
 
 u64 Searcher::node_count() {
@@ -390,7 +390,7 @@ Value Worker::search(
     }
 
     if (depth <= 0) {
-        return quiesce<IS_MAIN>(pos, ss, alpha, beta, ply);
+        return quiesce<IS_MAIN, PV_NODE>(pos, ss, alpha, beta, ply);
     }
 
     const bool ROOT_NODE = ply == 0;
@@ -464,10 +464,11 @@ Value Worker::search(
     Value raw_eval    = -VALUE_INF;
     ss->static_eval   = -VALUE_INF;
     if (!is_in_check) {
-        correction      = m_td.history.get_correction(pos);
+        correction      = excluded ? 0 : m_td.history.get_correction(pos);
         raw_eval        = tt_data && !is_mate_score(tt_data->eval) ? tt_data->eval : evaluate(pos);
         ss->static_eval = adj_shuffle(pos, raw_eval) + correction;
-        improving = (ss - 2)->static_eval != -VALUE_INF && ss->static_eval > (ss - 2)->static_eval;
+        improving =
+          is_valid_score((ss - 2)->static_eval) && ss->static_eval > (ss - 2)->static_eval;
 
         if (!tt_data) {
             m_searcher.tt.store(pos, ply, raw_eval, Move::none(), -VALUE_INF, 0, ttpv, Bound::None);
@@ -475,7 +476,8 @@ Value Worker::search(
     }
 
     // Internal Iterative Reductions
-    if ((PV_NODE || cutnode) && depth >= 8 && (!tt_data || tt_data->move == Move::none())) {
+    if ((PV_NODE || cutnode) && depth >= 8 && !excluded
+        && (!tt_data || tt_data->move == Move::none())) {
         depth--;
     }
 
@@ -491,11 +493,15 @@ Value Worker::search(
         return tt_adjusted_eval;
     }
 
-    if (!PV_NODE && !is_in_check && !pos.is_kp_endgame() && depth >= tuned::nmp_depth && !excluded
-        && tt_adjusted_eval >= beta + tuned::nmp_beta_margin && !is_being_mated_score(beta)
-        && !m_in_nmp_verification) {
-        int R = tuned::nmp_base_r + depth / 4
-              + std::min(3, (tt_adjusted_eval - beta) / tuned::nmp_beta_diff) + improving;
+    if (cutnode && !PV_NODE && !is_in_check && !pos.is_kp_endgame() && depth >= tuned::nmp_depth
+        && !excluded && tt_adjusted_eval >= beta + tuned::nmp_beta_margin
+        && !is_being_mated_score(beta) && !m_in_nmp_verification) {
+
+        i32 R = tuned::nmp_base_r + depth * tuned::nmp_depth_r
+              + std::min(3 * 64, (tt_adjusted_eval - beta) * 64 / tuned::nmp_beta_diff)
+              + improving * tuned::nmp_improving_r;
+        R /= 64;
+
         Position pos_after = pos.null_move();
 
         repetition_info.push(pos_after.get_hash_key(), true);
@@ -527,8 +533,8 @@ Value Worker::search(
 
     // Razoring
     if (!PV_NODE && !excluded && !is_in_check && depth <= tuned::razor_depth
-        && ss->static_eval + tuned::razor_margin * depth < alpha) {
-        const Value razor_score = quiesce<IS_MAIN>(pos, ss, alpha, beta, ply);
+        && tt_adjusted_eval + tuned::razor_margin * depth < alpha) {
+        const Value razor_score = quiesce<IS_MAIN, PV_NODE>(pos, ss, alpha, beta, ply);
         if (razor_score <= alpha) {
             return razor_score;
         }
@@ -558,8 +564,8 @@ Value Worker::search(
                 Position pos_after  = pos.move(m, m_td.push_psqt_state(), &m_searcher.tt);
                 repetition_info.push(pos_after.get_hash_key(), pos_after.is_reversible(m));
 
-                Value probcut_value =
-                  -quiesce<IS_MAIN>(pos_after, ss + 1, -probcut_beta, -probcut_beta + 1, ply + 1);
+                Value probcut_value = -quiesce<IS_MAIN, false>(pos_after, ss + 1, -probcut_beta,
+                                                               -probcut_beta + 1, ply + 1);
 
                 if (probcut_value >= probcut_beta) {
                     probcut_value =
@@ -635,10 +641,11 @@ Value Worker::search(
 
         // Singular extensions
         int extension = 0;
-        if (!excluded && tt_data && m == tt_data->move && depth >= tuned::sing_min_depth
-            && tt_data->depth >= depth - tuned::sing_depth_margin
+        if (!ROOT_NODE && tt_data && m == tt_data->move && !excluded
+            && depth >= tuned::sing_min_depth && is_valid_score(tt_data->score)
+            && !is_mate_score(tt_data->score) && tt_data->depth >= depth - tuned::sing_depth_margin
             && tt_data->bound() != Bound::Upper) {
-            Value singular_beta  = tt_data->score - depth * tuned::sing_beta_margin;
+            Value singular_beta  = tt_data->score - depth * tuned::sing_beta_margin / 64;
             int   singular_depth = depth / 2;
 
             ss->excluded_move    = m;
@@ -751,7 +758,7 @@ Value Worker::search(
             }
 
             if (ttpv && tt_data && tt_data->score <= alpha) {
-                reduction += tuned::lmr_tt_capture_red;
+                reduction += tuned::lmr_ttpv_fail_low;
             }
 
             if (tt_data && tt_data->move.is_capture() && !m.is_capture()) {
@@ -780,13 +787,21 @@ Value Worker::search(
             Depth reduced_depth = std::clamp<Depth>(new_depth - reduction, 1, new_depth);
             value = -search<IS_MAIN, false>(pos_after, ss + 1, -alpha - 1, -alpha, reduced_depth,
                                             ply + 1, true);
-            if (value > alpha && reduced_depth < new_depth) {
-                value = -search<IS_MAIN, false>(pos_after, ss + 1, -alpha - 1, -alpha, new_depth,
-                                                ply + 1, !cutnode);
-                if (quiet && (value <= alpha || value >= beta)) {
-                    m_td.history.update_cont_hist(pos, m, ply, ss,
-                                                  value <= alpha ? -stat_malus(new_depth)
-                                                                 : stat_bonus(new_depth));
+            if (value > alpha) {
+                const bool do_deeper = reduced_depth < new_depth && value > best_value + 94;
+                const bool do_shallower =
+                  !do_deeper && new_depth > 1 && value < best_value + new_depth;
+                new_depth += do_deeper;
+                new_depth -= do_shallower;
+
+                if (reduced_depth < new_depth) {
+                    value = -search<IS_MAIN, false>(pos_after, ss + 1, -alpha - 1, -alpha,
+                                                    new_depth, ply + 1, !cutnode);
+                    if (quiet && (value <= alpha || value >= beta)) {
+                        m_td.history.update_cont_hist(pos, m, ply, ss,
+                                                      value <= alpha ? -stat_malus(new_depth)
+                                                                     : stat_bonus(new_depth));
+                    }
                 }
             }
         } else if (!PV_NODE || moves_played > 1) {
@@ -893,7 +908,7 @@ Value Worker::search(
     return best_value;
 }
 
-template<bool IS_MAIN>
+template<bool IS_MAIN, bool PV_NODE>
 Value Worker::quiesce(const Position& pos, Stack* ss, Value alpha, Value beta, i32 ply) {
     ss->pv.clear();
 
@@ -919,6 +934,11 @@ Value Worker::quiesce(const Position& pos, Stack* ss, Value alpha, Value beta, i
         return get_draw_score();
     }
 
+    // Insufficient material check
+    if (pos.is_insufficient_material()) {
+        return get_draw_score();
+    }
+
     // Upcoming repetition detection
     if (alpha < 0 && repetition_info.has_game_cycle(pos, static_cast<usize>(ply))) {
         alpha = 0;
@@ -934,18 +954,15 @@ Value Worker::quiesce(const Position& pos, Stack* ss, Value alpha, Value beta, i
 
     // TT Probing
     auto tt_data = m_searcher.tt.probe(pos, ply);
-    if (tt_data
+    if (!PV_NODE && tt_data
         && (tt_data->bound() == Bound::Exact
             || (tt_data->bound() == Bound::Lower && tt_data->score >= beta)
             || (tt_data->bound() == Bound::Upper && tt_data->score <= alpha))) {
         return tt_data->score;
     }
 
-    bool is_in_check = pos.is_in_check();
-    bool ttpv =
-      tt_data
-        ? tt_data->ttpv()
-        : false;  // TODO: if we ever get to needing ttpv patches in quiescence, we might want to add PV_NODE handling in here also
+    bool  is_in_check = pos.is_in_check();
+    bool  ttpv        = PV_NODE || (tt_data && tt_data->ttpv());
     Value correction  = 0;
     Value raw_eval    = -VALUE_INF;
     Value static_eval = -VALUE_INF;
@@ -998,7 +1015,7 @@ Value Worker::quiesce(const Position& pos, Stack* ss, Value alpha, Value beta, i
         repetition_info.push(pos_after.get_hash_key(), pos_after.is_reversible(m));
 
         // Get search value
-        Value value = -quiesce<IS_MAIN>(pos_after, ss + 1, -beta, -alpha, ply + 1);
+        Value value = -quiesce<IS_MAIN, PV_NODE>(pos_after, ss + 1, -beta, -alpha, ply + 1);
 
         // TODO: encapsulate this and any other future adjustment to do "on going back" into a proper function
         repetition_info.pop();

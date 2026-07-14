@@ -122,7 +122,7 @@ public:
     u64  node_count();
     void reset();
     void resize_tt(size_t mb) {
-        tt.resize(mb);
+        tt.resize(mb, m_workers.size());
     }
 
 private:
@@ -190,7 +190,7 @@ private:
     template<bool IS_MAIN, bool PV_NODE>
     Value search(
       const Position& pos, Stack* ss, Value alpha, Value beta, Depth depth, i32 ply, bool cutnode);
-    template<bool IS_MAIN>
+    template<bool IS_MAIN, bool PV_NODE>
     Value quiesce(const Position& pos, Stack* ss, Value alpha, Value beta, i32 ply);
     Value evaluate(const Position& pos);
     Value adj_shuffle(const Position& pos, Value value);

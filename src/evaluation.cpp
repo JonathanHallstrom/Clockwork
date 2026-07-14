@@ -88,6 +88,24 @@ std::array<Bitboard, 64> extended_ring_table = []() {
     return extended_ring_table;
 }();
 
+
+std::array<Bitboard, 64> diagonal_squares_table = []() {
+    std::array<Bitboard, 64> diagonal_squares_table{};
+    for (u8 sq_idx = 0; sq_idx < 64; sq_idx++) {
+        Square sq = Square{sq_idx};
+
+        for (Direction dir : {Direction::NorthEast, Direction::NorthWest, Direction::SouthEast,
+                              Direction::SouthWest}) {
+            Bitboard sqb = Bitboard::from_square(sq);
+            sqb |= sqb.shift(dir);
+            sqb |= sqb.shift(dir).shift(dir);
+            sqb |= sqb.shift(dir).shift(dir).shift(dir).shift(dir);
+            diagonal_squares_table[sq_idx] |= sqb ^ Bitboard::from_square(sq);
+        }
+    }
+    return diagonal_squares_table;
+}();
+
 std::array<std::array<Bitboard, 64>, 2> passed_pawn_spans = []() {
     std::array<std::array<Bitboard, 64>, 2> passed_pawn_masks{};
     for (Color color : {Color::White, Color::Black}) {
@@ -145,23 +163,32 @@ PScore king_shelter(const Position& pos) {
 }
 
 template<Color color>
-PScore evaluate_pawns(const Position& pos) {
+std::tuple<PScore, i32> evaluate_pawns(const Position& pos) {
     constexpr i32   RANK_2 = 1;
     constexpr i32   RANK_3 = 2;
     constexpr Color them   = color == Color::White ? Color::Black : Color::White;
 
-    Bitboard pawns      = pos.board().bitboard_for(color, PieceType::Pawn);
-    Bitboard opp_pawns  = pos.board().bitboard_for(~color, PieceType::Pawn);
-    Square   our_king   = pos.king_sq(color);
-    Square   their_king = pos.king_sq(them);
-    PScore   eval       = PSCORE_ZERO;
+    Square our_king   = pos.king_sq(color);
+    Square their_king = pos.king_sq(them);
+    PScore eval       = PSCORE_ZERO;
 
-    eval += DOUBLED_PAWN_VAL * (pawns & pawns.shift(Direction::North)).ipopcount();
+    i32 passers = 0;
+
+    Bitboard pawns     = pos.board().bitboard_for(color, PieceType::Pawn);
+    Bitboard opp_pawns = pos.board().bitboard_for(~color, PieceType::Pawn);
+
+    Bitboard pawn_files = Bitboard::fill_verticals(pawns);
+    Bitboard doubled    = pawns & pawns.shift(Direction::North);
+    Bitboard isolated =
+      pawns & ~(pawn_files.shift(Direction::East) | pawn_files.shift(Direction::West));
+    eval += DOUBLED_PAWN_VAL * doubled.ipopcount();
+    eval += ISOLATED_PAWN_VAL * isolated.ipopcount();
 
     for (Square sq : pawns) {
         Square   push     = sq.push<color>();
         Bitboard stoppers = opp_pawns & passed_pawn_spans[static_cast<usize>(color)][sq.raw];
         if (stoppers.empty()) {
+            ++passers;
             eval += PASSED_PAWN[static_cast<usize>(sq.relative_sq(color).rank() - RANK_2)];
             if (pos.attack_table(color).read(push).popcount()
                 > pos.attack_table(them).read(push).popcount()) {
@@ -181,6 +208,7 @@ PScore evaluate_pawns(const Position& pos) {
         }
     }
 
+
     Bitboard phalanx = pawns & pawns.shift(Direction::East);
     for (Square sq : phalanx) {
         eval += PAWN_PHALANX[static_cast<usize>(sq.relative_sq(color).rank() - RANK_2)];
@@ -191,7 +219,7 @@ PScore evaluate_pawns(const Position& pos) {
         eval += DEFENDED_PAWN[static_cast<usize>(sq.relative_sq(color).rank() - RANK_3)];
     }
 
-    return eval;
+    return {eval, passers};
 }
 
 template<Color color>
@@ -234,14 +262,11 @@ PScore evaluate_pieces(const Position& pos) {
     Bitboard           own_early_pawns = own_pawns & early_ranks;
     Bitboard bb  = (blocked_pawns | own_early_pawns) | pos.attacked_by(opp, PieceType::Pawn);
     Bitboard bb2 = bb;
-    Bitboard opp_king_ring = king_ring_table[pos.king_sq(opp).raw];
     for (PieceId id : pos.get_piece_mask(color, PieceType::Knight)) {
         eval += KNIGHT_MOBILITY[pos.mobility_of(color, id, ~bb)];
-        eval += KNIGHT_KING_RING[pos.mobility_of(color, id, opp_king_ring)];
     }
     for (PieceId id : pos.get_piece_mask(color, PieceType::Bishop)) {
         eval += BISHOP_MOBILITY[pos.mobility_of(color, id, ~bb)];
-        eval += BISHOP_KING_RING[pos.mobility_of(color, id, opp_king_ring)];
         Square sq = pos.piece_list_sq(color)[id];
         eval += BISHOP_PAWNS[std::min(
                   static_cast<usize>(8),
@@ -250,21 +275,27 @@ PScore evaluate_pieces(const Position& pos) {
         ]
               * (!pos.is_square_attacked_by(sq, color, PieceType::Pawn)
                  + (blocked_pawns & Bitboard::central_files()).ipopcount());
+
+        Bitboard xray = diagonal_squares_table[sq.raw];
+        eval += BISHOP_XRAY_PAWNS * (xray & pos.bitboard_for(opp, PieceType::Pawn)).ipopcount();
     }
     bb2 |= pos.attacked_by(opp, PieceType::Knight) | pos.attacked_by(opp, PieceType::Bishop);
     for (PieceId id : pos.get_piece_mask(color, PieceType::Rook)) {
         eval += ROOK_MOBILITY[pos.mobility_of(color, id, ~bb)];
         eval += ROOK_MOBILITY[pos.mobility_of(color, id, ~bb2)];
-        eval += ROOK_KING_RING[pos.mobility_of(color, id, opp_king_ring)];
+        // Rook lineups
+        Bitboard rook_file = Bitboard::file_mask(pos.piece_list_sq(color)[id].file());
+        eval += ROOK_LINEUP
+              * (rook_file
+                 & (pos.bitboard_for(~color, PieceType::Queen)
+                    | pos.bitboard_for(color, PieceType::Queen)))
+                  .ipopcount();
     }
     bb2 |= pos.attacked_by(opp, PieceType::Rook);
     for (PieceId id : pos.get_piece_mask(color, PieceType::Queen)) {
         eval += QUEEN_MOBILITY[pos.mobility_of(color, id, ~bb)];
         eval += QUEEN_MOBILITY[pos.mobility_of(color, id, ~bb2)];
-        eval += QUEEN_KING_RING[pos.mobility_of(color, id, opp_king_ring)];
     }
-    eval += KING_MOBILITY[pos.mobility_of(color, PieceId::king(), ~bb)];
-
     if (pos.piece_count(color, PieceType::Bishop) >= 2) {
         eval += BISHOP_PAIR_VAL;
     }
@@ -333,6 +364,10 @@ PScore evaluate_king_safety(const Position& pos) {
     Bitboard king_ring     = king_ring_table[pos.king_sq(color).raw];
     Bitboard extended_ring = extended_ring_table[pos.king_sq(color).raw];
 
+    Bitboard flank =
+      king_flank[static_cast<usize>(color)][static_cast<usize>(pos.king_sq(color).file())];
+
+    // Piece attacks in inner/outer ring
     for (PieceType pt : {PieceType::Pawn, PieceType::Knight, PieceType::Bishop, PieceType::Rook,
                          PieceType::Queen}) {
         Bitboard attacked = pos.attacked_by(opp, pt);
@@ -344,7 +379,22 @@ PScore evaluate_king_safety(const Position& pos) {
               * outer.ipopcount();
     }
 
+    // Flank attack / defense status
+    Bitboard defended_by_us        = pos.attack_table(color).get_attacked_bitboard();
+    Bitboard double_defended_by_us = pos.attacked_by_two_or_more(color);
+
+    Bitboard attacked_by_them        = pos.attack_table(opp).get_attacked_bitboard();
+    Bitboard double_attacked_by_them = pos.attacked_by_two_or_more(opp);
+
+    eval += KS_FLANK_DEFENSE * (defended_by_us & flank).ipopcount();
+    eval += KS_FLANK_ATTACK * (attacked_by_them & flank).ipopcount();
+    eval += KS_FLANK_DOUBLE_DEFENSE * (double_defended_by_us & flank).ipopcount();
+    eval += KS_FLANK_DOUBLE_ATTACK * (double_attacked_by_them & flank).ipopcount();
+
+    // King shelter evaluation
     eval += king_shelter<color>(pos);
+
+    eval += KS_NO_QUEEN * (pos.bitboard_for(opp, PieceType::Queen).empty());
 
     return eval;
 }
@@ -354,6 +404,39 @@ PScore evaluate_threats(const Position& pos) {
     constexpr Color opp  = ~color;
     PScore          eval = PSCORE_ZERO;
 
+    Bitboard b, weak, defended, non_pawn_enemies, strongly_protected, safe;
+
+    non_pawn_enemies =
+      pos.board().get_color_bitboard(opp) & ~pos.bitboard_for(opp, PieceType::Pawn);
+
+    strongly_protected = pos.attacked_by(opp, PieceType::Pawn)
+                       | (pos.attacked_by_two_or_more(opp) & ~pos.attacked_by_two_or_more(opp));
+
+    defended = non_pawn_enemies & strongly_protected;
+
+    weak = pos.board().get_color_bitboard(opp) & ~strongly_protected
+         & pos.attack_table(color).get_attacked_bitboard();
+
+    if ((defended | weak).any()) {
+        // Minor threats
+        b = (defended | weak)
+          & (pos.attacked_by(color, PieceType::Knight) | pos.attacked_by(color, PieceType::Bishop));
+        for (Square sq : b) {
+            PieceType pt = pos.piece_at(sq);
+            eval += MINOR_THREAT[static_cast<usize>(pt) - static_cast<usize>(PieceType::Pawn)];
+        }
+        // Rook threats
+        b = weak & pos.attacked_by(color, PieceType::Rook);
+        for (Square sq : b) {
+            PieceType pt = pos.piece_at(sq);
+            eval += ROOK_THREAT[static_cast<usize>(pt) - static_cast<usize>(PieceType::Pawn)];
+        }
+
+        if ((weak & pos.attacked_by(color, PieceType::King)).any()) {
+            eval += KING_THREAT;
+        }
+    }
+
     Bitboard pawn_attacks = pos.attacked_by(color, PieceType::Pawn);
     eval +=
       PAWN_THREAT_KNIGHT * (pos.bitboard_for(opp, PieceType::Knight) & pawn_attacks).ipopcount();
@@ -362,22 +445,6 @@ PScore evaluate_threats(const Position& pos) {
     eval += PAWN_THREAT_ROOK * (pos.bitboard_for(opp, PieceType::Rook) & pawn_attacks).ipopcount();
     eval +=
       PAWN_THREAT_QUEEN * (pos.bitboard_for(opp, PieceType::Queen) & pawn_attacks).ipopcount();
-
-    Bitboard knight_attacks = pos.attacked_by(color, PieceType::Knight);
-    eval += KNIGHT_THREAT_BISHOP
-          * (pos.bitboard_for(opp, PieceType::Bishop) & knight_attacks).ipopcount();
-    eval +=
-      KNIGHT_THREAT_ROOK * (pos.bitboard_for(opp, PieceType::Rook) & knight_attacks).ipopcount();
-    eval +=
-      KNIGHT_THREAT_QUEEN * (pos.bitboard_for(opp, PieceType::Queen) & knight_attacks).ipopcount();
-
-    Bitboard bishop_attacks = pos.attacked_by(color, PieceType::Bishop);
-    eval += BISHOP_THREAT_KNIGHT
-          * (pos.bitboard_for(opp, PieceType::Knight) & bishop_attacks).ipopcount();
-    eval +=
-      BISHOP_THREAT_ROOK * (pos.bitboard_for(opp, PieceType::Rook) & bishop_attacks).ipopcount();
-    eval +=
-      BISHOP_THREAT_QUEEN * (pos.bitboard_for(opp, PieceType::Queen) & bishop_attacks).ipopcount();
 
     return eval;
 }
@@ -390,41 +457,154 @@ PScore evaluate_space(const Position& pos) {
     Bitboard        theirfiles = Bitboard::fill_verticals(pos.bitboard_for(them, PieceType::Pawn));
     Bitboard        openfiles  = ~(ourfiles | theirfiles);
     Bitboard        half_open_files = (~ourfiles) & theirfiles;
+    Bitboard        ourminors =
+      pos.bitboard_for(color, PieceType::Knight) | pos.bitboard_for(color, PieceType::Bishop);
 
     eval += ROOK_OPEN_VAL * (openfiles & pos.bitboard_for(color, PieceType::Rook)).ipopcount();
     eval +=
       ROOK_SEMIOPEN_VAL * (half_open_files & pos.bitboard_for(color, PieceType::Rook)).ipopcount();
 
+    eval += MINOR_BEHIND_PAWN
+          * (ourminors.shift_relative(color, Direction::North)
+             & (pos.bitboard_for(them, PieceType::Pawn) | pos.bitboard_for(color, PieceType::Pawn)))
+              .ipopcount();
+
+    Bitboard strongly_defended =
+      pos.attacked_by(color, PieceType::Pawn)
+      | (pos.attacked_by_two_or_more(color) & ~pos.attacked_by_two_or_more(them));
+
+    eval += RESTRICTED_SQUARES
+          * (pos.attack_table(color).get_attacked_bitboard() & ~strongly_defended
+             & pos.attack_table(them).get_attacked_bitboard())
+              .ipopcount();
+
     return eval;
 }
 
+template<Color color>
+PScore king_safety_activation(PScore& king_safety_score) {
+    // Apply sigmoid activation to king safety score
+    PScore activated = KING_SAFETY_ACTIVATION(king_safety_score);
+    return activated;
+}
+
+PScore apply_winnable(const Position& pos, PScore& score, usize phase) {
+
+    bool pawn_endgame = phase == 0;
+
+    Bitboard white_pawns = pos.bitboard_for(Color::White, PieceType::Pawn);
+    Bitboard black_pawns = pos.bitboard_for(Color::Black, PieceType::Pawn);
+
+    i32 pawn_count = (white_pawns | black_pawns).ipopcount();
+
+    Bitboard white_files = Bitboard::fill_verticals(white_pawns);
+    Bitboard black_files = Bitboard::fill_verticals(black_pawns);
+
+    i32 sym_files  = (white_files & black_files).ipopcount() / 8;
+    i32 asym_files = (white_files ^ black_files).ipopcount() / 8;
+
+    Score symmetry = static_cast<Score>(WINNABLE_SYM * sym_files + WINNABLE_ASYM * asym_files);
+
+    Score winnable = static_cast<Score>(WINNABLE_PAWNS * pawn_count + symmetry
+                                        + WINNABLE_PAWN_ENDGAME * pawn_endgame + WINNABLE_BIAS);
+
+    if (score.eg() < 0) {
+        winnable = static_cast<Score>(-winnable);
+    }
+
+    return score.complexity_add(winnable);
+}
+
+PScore apply_eg_scale(const Position& pos,
+                      PScore&         eval,
+                      isize           strong_phase,
+                      isize           weak_phase,
+                      i32             strong_passers,
+                      i32             weak_passers) {
+    // Strong pawn scaling
+    const Color strong_side = eval.eg() > 0 ? Color::White : Color::Black;
+    // Swap phases if we're in the weak side's perspective
+    if (strong_side == Color::Black) {
+        std::swap(strong_phase, weak_phase);
+        std::swap(strong_passers, weak_passers);
+    }
+
+    const isize strong_pawn_count = pos.ipiece_count(strong_side, PieceType::Pawn);
+    const isize weak_pawn_count   = pos.ipiece_count(~strong_side, PieceType::Pawn);
+
+    // Pawnless position scaling: if our material advantage is very thin and we have no pawns, scale down the eval significantly, as trading can lead to KBK or KNK draws
+    if (strong_pawn_count == 0) {
+        if (strong_phase - weak_phase <= 1) {
+            return eval.scale_eg<128>(strong_phase < 2 ? 0 : weak_phase <= 1 ? 8 : 28);
+        }
+    } else if (pos.is_opposite_bishops()) {
+        // Opposite bishops scaling: pure bishops endgame / other pieces present
+        if (strong_phase == 1 && weak_phase == 1) {
+            return eval.scale_eg<128>(28 + 8 * strong_passers
+                                      + 8 * (strong_pawn_count >= weak_pawn_count + 2));
+        } else {
+            return eval.scale_eg<128>(44 + 3 * pos.piece_count(strong_side));
+        }
+    }
+
+    const isize pcmul = 8 - strong_pawn_count;
+
+    return eval.scale_eg<128>(static_cast<i32>(128 - pcmul * pcmul));  // 64 - 128
+}
+
 Score evaluate_white_pov(const Position& pos, const PsqtState& psqt_state) {
-    const Color us    = pos.active_color();
-    usize       phase = pos.piece_count(Color::White, PieceType::Knight)
-                + pos.piece_count(Color::Black, PieceType::Knight)
-                + pos.piece_count(Color::White, PieceType::Bishop)
-                + pos.piece_count(Color::Black, PieceType::Bishop)
-                + 2
-                    * (pos.piece_count(Color::White, PieceType::Rook)
-                       + pos.piece_count(Color::Black, PieceType::Rook))
-                + 4
-                    * (pos.piece_count(Color::White, PieceType::Queen)
-                       + pos.piece_count(Color::Black, PieceType::Queen));
+    const Color us          = pos.active_color();
+    const isize white_phase = pos.ipiece_count(Color::White, PieceType::Knight)
+                            + pos.ipiece_count(Color::White, PieceType::Bishop)
+                            + pos.ipiece_count(Color::White, PieceType::Rook) * 2
+                            + pos.ipiece_count(Color::White, PieceType::Queen) * 4;
+
+    const isize black_phase = pos.ipiece_count(Color::Black, PieceType::Knight)
+                            + pos.ipiece_count(Color::Black, PieceType::Bishop)
+                            + pos.ipiece_count(Color::Black, PieceType::Rook) * 2
+                            + pos.ipiece_count(Color::Black, PieceType::Queen) * 4;
+
+    usize phase = std::min<usize>(white_phase + black_phase, 24);
 
     phase = std::min<usize>(phase, 24);
 
-    PScore eval = psqt_state.score();
+    PScore eval = psqt_state.score();  // Used for linear components
+
+    // pawn eval
+    auto [white_pawn_eval, white_passers] = evaluate_pawns<Color::White>(pos);
+    auto [black_pawn_eval, black_passers] = evaluate_pawns<Color::Black>(pos);
+    eval += white_pawn_eval - black_pawn_eval;
+
+    // pieces & space
     eval += evaluate_pieces<Color::White>(pos) - evaluate_pieces<Color::Black>(pos);
-    eval += evaluate_pawns<Color::White>(pos) - evaluate_pawns<Color::Black>(pos);
+    eval += evaluate_outposts<Color::White>(pos) - evaluate_outposts<Color::Black>(pos);
+    eval += evaluate_space<Color::White>(pos) - evaluate_space<Color::Black>(pos);
+
+    // Threats
+    eval += evaluate_threats<Color::White>(pos) - evaluate_threats<Color::Black>(pos);
     eval +=
       evaluate_pawn_push_threats<Color::White>(pos) - evaluate_pawn_push_threats<Color::Black>(pos);
+
+    // King safety
     eval += evaluate_potential_checkers<Color::White>(pos)
           - evaluate_potential_checkers<Color::Black>(pos);
-    eval += evaluate_threats<Color::White>(pos) - evaluate_threats<Color::Black>(pos);
-    eval += evaluate_king_safety<Color::White>(pos) - evaluate_king_safety<Color::Black>(pos);
-    eval += evaluate_space<Color::White>(pos) - evaluate_space<Color::Black>(pos);
-    eval += evaluate_outposts<Color::White>(pos) - evaluate_outposts<Color::Black>(pos);
+
+    // Nonlinear king safety components
+    PScore white_king_attack_total = evaluate_king_safety<Color::Black>(pos);
+    PScore black_king_attack_total = evaluate_king_safety<Color::White>(pos);
+
+    // Nonlinear adjustment
+    eval += king_safety_activation<Color::White>(white_king_attack_total)
+          - king_safety_activation<Color::Black>(black_king_attack_total);
+
     eval += (us == Color::White) ? TEMPO_VAL : -TEMPO_VAL;
+
+    // Winnable
+    eval = apply_winnable(pos, eval, phase);
+
+    // Eg scaling
+    eval = apply_eg_scale(pos, eval, white_phase, black_phase, white_passers, black_passers);
+
     return static_cast<Score>(eval.phase<24>(static_cast<i32>(phase)));
 };
 
